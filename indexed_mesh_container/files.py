@@ -9,6 +9,7 @@ import stat
 import time
 
 from .codec import Limits, MeshError, Operation, RAW
+from .extract import extract
 from .stream import Decoder, Encoder, drive, read_block, write_all
 
 PREFIX = '.imc-private-'
@@ -19,7 +20,7 @@ def identity(info):
 
 
 @contextlib.contextmanager
-def publication(path, source, op, barrier):
+def publication(path, source, op, barrier, aliases=()):
     path = Path(path)
     op.check(path.name and not path.name.startswith(PREFIX), 'target')
     token = PREFIX + hashlib.sha256(os.fsencode(path.name)).hexdigest()
@@ -41,7 +42,8 @@ def publication(path, source, op, barrier):
             except FileNotFoundError:
                 return
             op.check(stat.S_ISREG(info.st_mode), 'target')
-            op.check(identity(info) != identity(source), 'same_file')
+            op.check(identity(info) != identity(source) and
+                     all(identity(info) != identity(alias) for alias in aliases), 'same_file')
 
         check_target()
         try:
@@ -85,20 +87,20 @@ def publication(path, source, op, barrier):
         os.close(lock_fd)
 
 
-def execute(command, reader, output=None, *, kind=None, number=None, limits=Limits(),
-            deadline=None, barrier=None):
+def execute(command, reader, output=None, *, kind=None, number=None, numbers=None,
+            aliases=(), limits=Limits(), deadline=None, barrier=None):
     role = 'raw' if command == 'encode' else 'frame'
     op = Operation(limits, 'output', deadline)
     deadline = op.deadline
     if command == 'verify':
         result = drive(reader, Decoder(lambda *_: None, limits, deadline=deadline))
         return summary(result, result.sha256, result.size)
-    if command not in ('encode', 'decode', 'block'):
+    if command not in ('encode', 'decode', 'block', 'extract'):
         raise ValueError(command)
     source = os.fstat(reader.fileno())
-    if command == 'block' and not stat.S_ISREG(source.st_mode):
+    if command in ('block', 'extract') and not stat.S_ISREG(source.st_mode):
         raise MeshError('input_type', role)
-    with publication(output, source, op, barrier) as stage:
+    with publication(output, source, op, barrier, aliases=aliases) as stage:
         digest = hashlib.sha256()
         size = 0
 
@@ -128,7 +130,7 @@ def execute(command, reader, output=None, *, kind=None, number=None, limits=Limi
                 store(RAW.pack(b'IMR1', result.vertices, result.faces))
             op.check(size == result.size and digest.hexdigest() == result.sha256, 'readback', 0)
             report = summary(result, digest.hexdigest(), size)
-        else:
+        elif command == 'block':
             try:
                 raw, count = read_block(reader, kind, number, limits, deadline=deadline)
             except OSError as exc:
@@ -137,6 +139,13 @@ def execute(command, reader, output=None, *, kind=None, number=None, limits=Limi
             report = dict(scope='index_and_block', kind='vertex' if kind == 1 else 'face',
                           number=number, first=128 * number, records=count, size=size,
                           sha256=digest.hexdigest())
+        else:
+            if numbers is None:
+                raise ValueError(command)
+            report, expected = extract(reader, numbers, store, limits, deadline=deadline)
+            stage.seek(0)
+            verified = drive(stage, Decoder(lambda *_: None, limits, deadline=deadline))
+            op.check(verified == expected, 'readback', 0)
         if command != 'encode':
             stage.seek(0)
             replay = hashlib.sha256()

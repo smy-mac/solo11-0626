@@ -8,9 +8,16 @@ python3 -B -m indexed_mesh_container decode model.imc --output restored.imr
 cat model.imr | python3 -B -m indexed_mesh_container encode - --output streamed.imc
 cat model.imc | python3 -B -m indexed_mesh_container verify -
 python3 -B -m indexed_mesh_container block model.imc --kind vertex --number 0 --output first.vertices
+python3 -B -m indexed_mesh_container extract model.imc --list faces.bin --output subset.imc
 ```
 
 `verify` 完整走解码路径并返回恢复原始数据的摘要；其它命令的摘要覆盖实际输出。`block` 输出原始连续记录，不加 IMR1 头，面索引保持全局编号。其 JSON 中 `scope` 为 `index_and_block`，并给出类型内零基块号和第一条记录的类型内序号。完整验证的范围为 `full`。失败时 stderr 提供 `category`、`role` 和适用的零基 `offset`，无法定位到输入字节的操作错误使用 `null`。
+
+## 面提取
+
+`extract` 从稳定的 IMC1 普通文件和一份清单交付可独立使用的 IMC1 v1 文件。清单是二进制文件，每个面号为一条 u32 小端零基编号，按工单顺序排列，最多 65,536 项；空清单交付合法空网格。产物的面按清单顺序排列，同一面号出现几次交付几次，角点顺序不变；被引用源顶点按源编号升序各保留一条记录（坐标与属性字节原样，缺席与空属性仍可区分），产物顶点编号从零连续。同一输入重复导出字节一致。
+
+提取只读取源文件的固定头、固定尾、完整目录和含所选面及其实际引用顶点的块（含块头与 CRC），完整索引和这些所需块须通过全部结构、引用、属性与 CRC 检查；其余块正文或全流摘要损坏不影响交付。摘要 JSON 的 `scope` 为 `extract`，并给出 `source_bytes`、`source_intervals`（按逻辑字节偏移的实际读区间）和 `staging_peak`。清单、源文件和输出的错误分别以 `role` 为 `list`、`frame`、`output` 区分，源格式错误给出零基字节偏移。
 
 ## 同步接口
 
@@ -33,4 +40,4 @@ python3 -B -m unittest discover -s tests -v
 python3 -B tools/verify_baseline.py --report-dir /tmp/imc-evidence
 ```
 
-基线离线编译 Python 源码至临时目录、执行测试并运行四轮负载。每轮两个独立工作进程，共用开始屏障，每个进程处理六个网格。生成规则见 `tests/reference.py` 的 `workload`。种子为 `90731 + 工作进程号 × 100 + 网格号`，网格类型依网格号对三取余，依次为相邻、极值随机、重复退化。每个网格有 1025 顶点和 1537 面，分别读末尾顶点块 8 和面块 12。`input_sha256` 按进程号、网格号顺序记录 IMR1 的 SHA-256。独立参考验证和生成在计时外。报告含每轮测量、完整测试及工作进程日志、实际平台和配额。吞吐取三轮中位数。峰值 RSS 由控制器直接 `wait4` 回收工作 PID 得到，取三轮六个 PID 中的单进程最大值。运行日期、宿主或镜像等缺少可确认信息时保留 `unknown`，Linux 作者测量与目标 Mac 环境分别看待。
+基线离线编译 Python 源码至临时目录、执行测试并运行四轮负载。每轮两个独立工作进程，共用开始屏障，每个进程处理六个网格。生成规则见 `tests/reference.py` 的 `workload`。种子为 `90731 + 工作进程号 × 100 + 网格号`，网格类型依网格号对三取余，依次为相邻、极值随机、重复退化。每个网格有 1025 顶点和 1537 面，分别读末尾顶点块 8 和面块 12，并用面号清单 `1536, 127, 128, 32, 31, 0, 1536` 导出独立容器。`input_sha256` 按进程号、网格号顺序记录 IMR1 的 SHA-256。独立参考验证和生成在计时外，逐件核对每次导出的产物字节、实际返回的源字节与读区间。报告含每轮测量、完整测试及工作进程日志、实际平台和配额。吞吐取三轮中位数。峰值 RSS 由控制器直接 `wait4` 回收工作 PID 得到，取三轮六个 PID 中的单进程最大值。运行日期、宿主或镜像等缺少可确认信息时保留 `unknown`，Linux 作者测量与目标 Mac 环境分别看待。

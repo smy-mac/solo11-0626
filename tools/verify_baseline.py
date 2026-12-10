@@ -11,6 +11,7 @@ import select
 import shutil
 import signal
 import statistics
+import struct
 import subprocess
 import sys
 import tempfile
@@ -25,6 +26,7 @@ import reference
 
 PYTHON = sys.executable or shutil.which('python3') or os.readlink('/proc/self/exe')
 TEST = [PYTHON, '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-v']
+LISTING = (1536, 127, 128, 32, 31, 0, 1536)
 
 
 def require(condition, message):
@@ -88,23 +90,49 @@ def worker(folder, gate, ready):
     require(os.read(gate, 1) == b'+', 'start pipe')
     os.close(gate)
     for i in range(6):
-        for command, src, dst, kind, number in (
-            ('encode', 'raw', 'imc', None, None), ('decode', 'imc', 'decoded', None, None),
-            ('block', 'imc', 'vertex', 1, 8), ('block', 'imc', 'face', 2, 12),
+        for command, src, dst, extra in (
+            ('encode', 'raw', 'imc', {}), ('decode', 'imc', 'decoded', {}),
+            ('block', 'imc', 'vertex', dict(kind=1, number=8)),
+            ('block', 'imc', 'face', dict(kind=2, number=12)),
+            ('extract', 'imc', 'extract', dict(numbers=LISTING)),
         ):
             with hard_deadline(60, 'raw' if command == 'encode' else 'frame') as deadline:
                 with (folder / f'{i}.{src}').open('rb', buffering=0) as source:
-                    result = execute(command, source, folder / f'{i}.{dst}', kind=kind, number=number,
-                                     deadline=deadline)
-            if i == 5 and dst == 'face':
-                finish = time.monotonic_ns()
+                    result = execute(command, source, folder / f'{i}.{dst}', deadline=deadline, **extra)
             print(json.dumps(dict(mesh=i, command=command, result=result)), flush=True)
-    print(json.dumps(dict(finish_ns=finish)), flush=True)
+    print(json.dumps(dict(finish_ns=time.monotonic_ns())), flush=True)
+
+
+def extracted(model, listing):
+    """Independent extract expectation: listing order faces, ascending vertices."""
+    vertices, faces = model
+    selected = [faces[number] for number in listing]
+    used = sorted({vertex for face in selected for vertex in face})
+    mapping = {vertex: new for new, vertex in enumerate(used)}
+    return ([vertices[vertex] for vertex in used],
+            [tuple(mapping[vertex] for vertex in face) for face in selected])
+
+
+def expected_regions(frame, model, listing):
+    """Source byte intervals an extract may return: head, tail, directory, needed blocks."""
+    start, size = struct.unpack_from('<QI', frame, len(frame) - 76)
+    regions = {(0, 14), (len(frame) - 80, len(frame)), (start, start + size)}
+    needed = {(2, number // 128) for number in listing}
+    for number in listing:
+        needed.update((1, vertex // 128) for vertex in model[1][number])
+    for index in range(struct.unpack_from('<I', frame, start)[0]):
+        kind, number, position, span = struct.unpack_from('<BIQI', frame, start + 4 + 17 * index)
+        if (kind, number) in needed:
+            regions.add((position, position + span))
+    return regions
 
 
 def verify_outputs(directory):
     for worker_number in range(2):
         folder = directory / str(worker_number)
+        reports = [json.loads(line) for line in (folder / 'stdout').read_text().splitlines()]
+        extracts = {entry['mesh']: entry['result'] for entry in reports
+                    if entry.get('command') == 'extract'}
         for i in range(6):
             model = reference.workload(worker_number, i)
             frame = (folder / f'{i}.imc').read_bytes()
@@ -114,6 +142,17 @@ def verify_outputs(directory):
             vertices, faces = reference.records(model)
             require((folder / f'{i}.vertex').read_bytes() == vertices[-1], 'vertex slice')
             require((folder / f'{i}.face').read_bytes() == faces[-1], 'face slice')
+            product = (folder / f'{i}.extract').read_bytes()
+            expected = extracted(model, LISTING)
+            require(product == reference.frame(expected), 'extract canonical bytes')
+            require(reference.interpret(product) == expected, 'extract interpretation')
+            report = extracts[i]
+            regions = expected_regions(frame, model, LISTING)
+            require(set(map(tuple, report['source_intervals'])) == regions,
+                    'extract read intervals')
+            require(report['source_bytes'] == sum(stop - start for start, stop in regions),
+                    'extract source bytes')
+            require(0 < report['staging_peak'] <= 16 << 20, 'extract staging bound')
 
 
 def round_run(directory, end, evidence):
@@ -197,7 +236,8 @@ def main():
     report = dict(kind='systems-baseline-v1', environment=environment(),
                   command=['python3', '-B', *sys.argv], workload=dict(records=12, concurrency=2,
                   warmup=1, repetitions=3, seed=90731, vertices_per_mesh=1025, faces_per_mesh=1537,
-                  vertex_block=8, face_block=12), checks=[], measurements=[], rounds=[],
+                  vertex_block=8, face_block=12, extract_listing=list(LISTING)),
+                  checks=[], measurements=[], rounds=[],
                   rss_method='maximum single measured worker lifetime ru_maxrss via direct wait4; Linux KiB, Darwin bytes / 1024')
     status = 1
     end = time.monotonic() + 600
@@ -228,6 +268,7 @@ def main():
         report['checks'] = [dict(name=name, passed=True) for name in (
             'canonical bytes and independent array interpretation', 'streaming malformed inputs and limits',
             'local read isolation and stable diagnostics', 'two concurrent independent file workloads',
+            'extract standalone products with per-export source byte and interval accounting',
             'SIGKILL before publication preserves output and restart verifies all three writers')]
         status = 0
     except Exception:
